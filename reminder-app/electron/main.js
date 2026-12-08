@@ -141,8 +141,8 @@ function refitPetWindow() {
     debugLog(`[PetWindow] bounds 失配，纠正 old=${JSON.stringify(old)} new=${JSON.stringify(target)} scaleFactor=${display.scaleFactor}`)
     petWindow.setBounds(target)
   }
-  // Windows 在 DPI 变化/启动早期偶发弄丢 skipTaskbar，任务栏会多出一个点了没反应的
-  // 幽灵图标（focusable:false 的本窗口点击无响应）。这里幂等重申，借每次 refit 自愈
+  // 幂等重申一次 DeleteTab 兜底。窗口已带 WS_EX_TOOLWINDOW（见 createPetWindow），任务栏
+  // 本就不会给它发按钮，这行平时是空操作
   petWindow.setSkipTaskbar(true)
 }
 
@@ -281,80 +281,193 @@ function onPetRendererReady() {
 
 // ===== explorer 重启看门狗 =====
 // 背景（2026-08-19 实锤）：本机 explorer.exe 频繁崩溃重启（事件日志每天 1~2 次，
-// ucrtbase.dll 0xc0000409，多为第三方 shell 扩展污染所致）。任务栏随 explorer 整体重建，
-// 但窗口的 skipTaskbar 注册不会自动恢复——宠物窗口以 "Live2D Pet" 幽灵图标挤进任务栏
-// （focusable:false 点不动），隐藏在托盘的主窗口也被翻成“可见+最小化”占任务栏，且桌面
-// 合成器重建会让透明窗口的渲染表面失效（宠物消失）。Electron 不处理 Windows 的
-// TaskbarCreated 广播，只能轮询 explorer 的 pid 变化来发现重启并自愈。
-// 用 tasklist 查询（异步、windowsHide 不闪窗），CSV 行形如 "explorer.exe","1234",...
-function queryExplorerPid() {
+// ucrtbase.dll 0xc0000409，崩溃的 explorer 里加载着多个第三方注入模块，未逐一验证）。
+// 任务栏随 explorer 整体重建、桌面合成器重启：当时宠物窗口以 "Live2D Pet" 幽灵图标挤进
+// 任务栏（focusable:false 点不动——现已由 WS_EX_TOOLWINDOW 从规则上排除，见
+// createPetWindow），隐藏在托盘的主窗口会被翻成「可见+最小化」占任务栏，透明窗口的渲染
+// 表面也会失效（宠物消失）。Electron 不向页面暴露 TaskbarCreated，只能主动发现 explorer
+// 重启再自愈。
+//
+// 探测手段（2026-12-02 实测）：explorer 重启时 Electron 不触发任何事件——screen 的
+// display-*、窗口事件、app 的焦点事件全都不响，工作区尺寸也不变——所以只能轮询。
+// 用两级检查兼顾开销与延迟：
+//   1) 廉价存活检查：每秒对已知的 explorer pid 调一次 process.kill(pid, 0)，只是一次
+//      系统调用、不产生进程。进程退出后即使内核对象还被别的进程握着（WER 收集报告时）
+//      也抛 ESRCH，所以退出后 1 秒内就能发现。
+//   2) tasklist：只在需要发现 pid 时才跑——启动时、发现退出后找新进程、每 60 秒对账一次。
+//      tasklist 一次约 94ms 墙上时间 / 36ms CPU；固定 5 秒轮询一天要起 1.7 万次进程，
+//      这样做一天约 1.5 千次，发现重启却快得多。
+//
+// tasklist 必须按当前会话过滤：它列出的是**所有会话**的 explorer.exe，旧会话注销时可能
+// 留下卡死的僵尸 explorer 排在最前（11-18 起一个 24KB 的僵尸在旧会话里活了 8 天，看门狗
+// 基线一直是它，期间 explorer 每次崩溃都发现不了）。CSV 行形如
+// "explorer.exe","1234","Console","5","24 K"（镜像名 | 会话名 | 会话号 | 内存），镜像名
+// 可能是中文，只按数字解析
+const SHELL_TICK_MS = 1000             // 廉价存活检查的节奏
+const SHELL_FAST_SCAN_MS = 1000        // 等 explorer 出现时的快节奏
+const SHELL_SLOW_SCAN_MS = 5 * 1000    // 一直等不到时的慢节奏
+const SHELL_FAST_WINDOW_MS = 20 * 1000 // 快节奏持续的时间，超过后退回慢节奏
+const SHELL_RESCAN_MS = 60 * 1000      // 存活时定期用 tasklist 对账的间隔（同会话新增了 explorer 等）
+const SHELL_AWAIT_NEW_MS = 60 * 1000   // 有 explorer 退出后，等新进程出现的最长记挂时间
+// 检测到重启后的二次自愈延迟：新 explorer 进程出现后任务栏还要几秒才建好，第一次自愈可能过早
+const EXPLORER_HEAL_REPEAT_MS = 10 * 1000
+// 同理，托盘提示文字更晚再补一次
+const SHELL_TRAY_TIP_MS = 40 * 1000
+
+// 返回 tasklist 的 CSV 输出；失败时返回 null（与「没有匹配项」区分开：后者 tasklist 正常
+// 退出并打印一行提示信息）
+function runTasklist(filters) {
+  const args = ['/FO', 'CSV', '/NH']
+  for (const f of filters) args.push('/FI', f)
   return new Promise((resolve) => {
-    execFile('tasklist', ['/FO', 'CSV', '/NH', '/FI', 'IMAGENAME eq explorer.exe'],
-      { windowsHide: true }, (err, stdout) => {
-      if (err) return resolve(null)
-      const m = stdout.match(/"explorer\.exe","(\d+)"/i)
-      resolve(m ? Number(m[1]) : null)
+    // 异步、windowsHide 不闪窗
+    execFile('tasklist', args, { windowsHide: true }, (err, stdout) => {
+      resolve(err ? null : String(stdout))
     })
   })
 }
 
-async function watchExplorerRestart() {
-  let lastPid = await queryExplorerPid()
-  debugLog(`[ExplorerWatch] 基线 explorer pid=${lastPid}`)
-  setInterval(async () => {
-    try {
-      const pid = await queryExplorerPid()
-      if (pid === null) return                    // explorer 不在（崩溃后未拉起的空窗期）或查询失败
-      if (lastPid === null) { lastPid = pid; return }  // 首次拿到基线，不算重启
-      if (pid === lastPid) return                 // pid 未变，无事发生
-
-      const oldPid = lastPid
-      lastPid = pid
-      debugLog(`[ExplorerWatch] 检测到 explorer 重启(${oldPid}→${pid})，自愈窗口任务栏注册`)
-
-      // 宠物窗口 hide → skip(false) → skip(true) → show、主窗口收回托盘，见 reRegisterPetWindow
-      reRegisterPetWindow('[ExplorerWatch]')
-    } catch { /* 单轮失败忽略，下一轮轮询再试 */ }
-  }, 15 * 1000)
+// 当前进程所在会话号：拿自身 PID 查 tasklist，取第 4 列
+async function querySessionId() {
+  const out = await runTasklist([`PID eq ${process.pid}`])
+  const m = out && out.match(/","\d+","[^"]*","(\d+)","/)
+  return m ? Number(m[1]) : null
 }
 
-// 完整重注册序列，explorer 看门狗与开机自愈（schedulePetBootHeal）共用。
-// 必须走 hide → skip(false) → skip(true) → show：explorer 重启/晚建后旧的 skipTaskbar
-// 注册已随旧任务栏蒸发，直接重申 skip(true) 对已冒出来的按钮无效，先 false 再 true
-// 才能强制对新任务栏完整重走一遍注册两端；hide/show 重建透明窗口的合成表面（修
-// 「宠物消失、切常驻也没反应」的半死窗口）；bringPetToFront 校准 bounds 与置顶。
-// 主窗口本应隐藏在托盘、却被任务栏重建翻成「可见+最小化」时一并收回
+let sessionId = null
+
+// 本会话当前所有 explorer.exe 的 pid。默认配置下一个会话只有一个；系统若开了「在单独的
+// 进程中打开文件夹窗口」会有多个，全部跟踪。tasklist 自身失败时返回 null
+async function queryExplorerPids() {
+  if (sessionId === null) {
+    sessionId = await querySessionId()
+    if (sessionId !== null) debugLog(`[ExplorerWatch] 当前会话号=${sessionId}`)
+  }
+  // 会话号查不到（tasklist 异常）时退化为不过滤
+  const out = sessionId !== null
+    ? await runTasklist(['IMAGENAME eq explorer.exe', `SESSION eq ${sessionId}`])
+    : await runTasklist(['IMAGENAME eq explorer.exe'])
+  if (out === null) return null
+  return [...out.matchAll(/"explorer\.exe","(\d+)"/gi)].map(m => Number(m[1]))
+}
+
+// 进程是否还在。只有 ESRCH（进程号不存在）才算没了；EPERM（进程在但无权打开，如别的
+// 会话里的僵尸 explorer）等其它错误一律按「还在」处理
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return e.code !== 'ESRCH'
+  }
+}
+
+async function watchExplorerRestart() {
+  let known = new Set()        // 本会话当前已知的 explorer pid
+  let baselineDone = false     // 基线建立之后，再有 explorer 退出才算 shell 重启
+  let awaitingUntil = 0        // 有已知的 explorer 退出了、在等新进程出现：到期前新 pid 一出现就自愈
+  let died = []                // 这次事件里退出的 pid，仅用于日志
+  let emptySince = 0           // 本会话一个 explorer 都没有的状态是从何时开始的（0 = 不处于该状态）
+  let lastScan = 0             // 上次成功 tasklist 的时间
+  let scanBackoff = SHELL_SLOW_SCAN_MS   // tasklist 连续失败时的重试间隔（指数退避，封顶对账间隔）
+
+  // 等 explorer 出现的节奏：先快后慢，省得一直等不到时无谓地起进程
+  const scanDelay = (waited) => (waited < SHELL_FAST_WINDOW_MS ? SHELL_FAST_SCAN_MS : SHELL_SLOW_SCAN_MS)
+
+  async function tick() {
+    try {
+      const now = Date.now()
+
+      // 1) 廉价存活检查：已知的 explorer 里谁没了
+      const gone = [...known].filter(p => !isProcessAlive(p))
+      for (const p of gone) known.delete(p)
+      if (gone.length && baselineDone) {
+        if (awaitingUntil <= now) died = []
+        awaitingUntil = now + SHELL_AWAIT_NEW_MS
+        died.push(...gone)
+        debugLog(`[ExplorerWatch] explorer ${gone.join(',')} 已退出`)
+      }
+      if (known.size === 0 && emptySince === 0) emptySince = now
+
+      // 2) 需要 tasklist 的三种情况：手头没有 pid、在等新进程、到对账时间了
+      const awaiting = awaitingUntil > now
+      if (known.size === 0 || awaiting || now - lastScan >= SHELL_RESCAN_MS) {
+        const pids = await queryExplorerPids()
+        if (pids === null) {
+          // tasklist 失败：这一轮什么都不改（既不清基线也不下结论），退避后重试。
+          // 失败曾被当成「没有 explorer」，查询一恢复就把同一个 explorer 误判成刚重启
+          lastScan = now - SHELL_RESCAN_MS + scanBackoff
+          scanBackoff = Math.min(scanBackoff * 2, SHELL_RESCAN_MS)
+        } else {
+          lastScan = now
+          scanBackoff = SHELL_SLOW_SCAN_MS
+          const fresh = pids.filter(p => !known.has(p))
+          if (!baselineDone) {
+            // 第一次见到本会话的 explorer：建立基线，不算重启
+            if (pids.length) {
+              known = new Set(pids)
+              baselineDone = true
+              debugLog(`[ExplorerWatch] 基线 explorer pid=${pids.join(',')}`)
+            }
+          } else if (fresh.length && (awaiting || emptySince > 0)) {
+            // shell 重启完成：之前有 explorer 退出过（或本会话一度没有 explorer），新的出现了
+            debugLog(`[ExplorerWatch] 检测到 explorer 重启(${died.join(',')}→${fresh.join(',')})，自愈窗口`)
+            onShellRestarted()
+            awaitingUntil = 0
+            died = []
+          }
+          // 只增不减：退出由上面的存活检查负责发现，tasklist 没列出不代表进程没了
+          for (const p of pids) known.add(p)
+        }
+      }
+      if (known.size > 0) emptySince = 0
+    } catch { /* 本轮异常忽略，下一轮再试 */ }
+
+    // 3) 排下一轮
+    const now = Date.now()
+    let delay = SHELL_TICK_MS
+    if (known.size === 0) delay = scanDelay(now - emptySince)
+    else if (awaitingUntil > now) delay = scanDelay(now - (awaitingUntil - SHELL_AWAIT_NEW_MS))
+    setTimeout(tick, delay)
+  }
+
+  setTimeout(tick, 0)
+}
+
+// 检测到 shell 重启后的自愈。新 explorer 进程出现后任务栏还要几秒才建好，所以立即自愈之外，
+// 10 秒后再完整补一次；托盘提示文字更容易错过任务栏建成的时机，40 秒后单独再补一次
+function onShellRestarted() {
+  reRegisterPetWindow('[ExplorerWatch]')
+  setTimeout(() => reRegisterPetWindow('[ExplorerWatch] 延迟重申'), EXPLORER_HEAL_REPEAT_MS)
+  setTimeout(restoreTrayTooltip, SHELL_TRAY_TIP_MS)
+}
+
+// Electron 收到 TaskbarCreated 后会用 ResetIcon() 重新添加托盘图标，但只带回点击回调与
+// 图片、不带回提示文字（v41.1.0 的 shell/browser/ui/win/notify_icon.cc 里 ResetIcon 没设
+// NIF_TIP）——图标还在、能点，只是悬停不再显示名字（2026-12-02 实测并读源码确认）。
+// 重新设一次即可
+function restoreTrayTooltip() {
+  if (tray && !tray.isDestroyed()) tray.setToolTip('提醒小助手')
+}
+
+// explorer 重启后的窗口自愈（任务栏随 explorer 整体重建、桌面合成器重启）。
+// 宠物窗口带 WS_EX_TOOLWINDOW（见 createPetWindow 的 type:'toolbar'），重建后的任务栏
+// 规则上就不会给它发按钮，所以这里不再翻转 skipTaskbar：hide → show 重建透明窗口的
+// 合成表面（修「宠物消失、切常驻也没反应」的半死窗口），bringPetToFront 校准 bounds
+// 与置顶，最后幂等重申一次 DeleteTab 兜底；托盘图标的提示文字也要重设（见
+// restoreTrayTooltip）。主窗口本应隐藏在托盘、却被任务栏重建翻成「可见+最小化」时一并收回
 function reRegisterPetWindow(tag) {
   if (petWindow && !petWindow.isDestroyed()) {
     petWindow.hide()
-    petWindow.setSkipTaskbar(false)
-    petWindow.setSkipTaskbar(true)
     petWindow.show()
+    petWindow.setSkipTaskbar(true)
     bringPetToFront()
-    debugLog(`${tag} 宠物窗口已重新注册 skipTaskbar 并拉回最前`)
+    debugLog(`${tag} 宠物窗口已重建表面并拉回最前`)
   }
+  restoreTrayTooltip()
   if (mainWindow && !mainWindow.isDestroyed() && mainWindowHiddenByTray && mainWindow.isVisible()) {
     debugLog(`${tag} 主窗口被任务栏重建翻出，重新隐藏到托盘`)
     mainWindow.hide()
-  }
-}
-
-// ===== 开机自启后的宠物窗口定时自愈 =====
-// 快速启动的开机会话里，任务栏/DWM 的初始化可能晚于自启的应用：三道防线的 skipTaskbar
-// 登记落在任务栏建成之前（幽灵图标）、透明窗口合成表面出生即坏（宠物不显示），而
-// explorer 没有重启（pid 不变）时 explorer 看门狗不会触发——日志里所有动作都「成功」，
-// 故障却真实存在，只能靠用户手动重启应用恢复（2026-09-15/16/17 日志实锤：三次开机后
-// 60~96 秒内的手动退出重开）。对策：--hidden 会话在宠物窗口 show 后 20s/60s 各做一次
-// one-shot 完整重注册，此时桌面必已就绪，等价于替用户自动做一次「托盘退出再打开」
-const PET_BOOT_HEAL_DELAYS_MS = [20 * 1000, 60 * 1000]
-let petBootHealScheduled = false
-
-function schedulePetBootHeal() {
-  if (!startHidden || petBootHealScheduled) return
-  petBootHealScheduled = true
-  debugLog(`[PetWindow] --hidden 自启，排定开机自愈：show 后 ${PET_BOOT_HEAL_DELAYS_MS.map(d => d / 1000).join('/')} 秒各做一次完整重注册`)
-  for (const delay of PET_BOOT_HEAL_DELAYS_MS) {
-    setTimeout(() => reRegisterPetWindow('[PetWindow]'), delay)
   }
 }
 
@@ -371,8 +484,15 @@ function createPetWindow() {
     transparent: true,
     frame: false,
     alwaysOnTop: true,
-    // 先不显示，等 ready-to-show 时"先 skip 再 show"——这是让透明窗口可靠跳过
-    // 任务栏的关键顺序（见下方三道防线）
+    // 工具窗口：Windows 上 Electron 据此给窗口加 WS_EX_TOOLWINDOW（实测 exstyle
+    // 0x82800A8）。这是让任务栏不给宠物窗口发按钮的唯一持久手段——setSkipTaskbar(true)
+    // 底层只是一次性的 ITaskbarList::DeleteTab，窗口上不留标记，而 explorer 几乎每天
+    // 崩溃重启、任务栏重建时会重新枚举顶层窗口，给所有可见、无 owner、非 TOOLWINDOW 的
+    // 窗口各发一个按钮，宠物窗口就成了点不动的 "Live2D Pet" 幽灵图标（2026-11-26 实锤：
+    // 历次幽灵图标都紧跟在 explorer 崩溃之后）。带上 TOOLWINDOW 后从规则上就不进任务栏，
+    // 也不进 Alt+Tab
+    type: 'toolbar',
+    // 先不显示，等 ready-to-show 再 show
     show: false,
     skipTaskbar: true,
     resizable: false,
@@ -394,15 +514,11 @@ function createPetWindow() {
   // 让透明区域点击穿透（forward:true 允许 mousemove 事件传递）
   petWindow.setIgnoreMouseEvents(true, { forward: true })
 
-  // 透明（layered）窗口在 Windows 上，构造选项里的 skipTaskbar 不可靠——开机自启时
-  // explorer/DPI 尚未就绪的竞态下，窗口会钻进任务栏形成"点了没反应的幽灵图标"
-  //（focusable:false 导致点它没反应）。单靠 refitPetWindow 的重申不够：refit 只在
-  // 冒气泡/显示器事件时才跑，开机后到首次冒气泡之间没有重申机会。这里用三道防线：
-  // 1) 创建后立即显式 setSkipTaskbar（不依赖构造选项）；
-  // 2) ready-to-show 里"先 skip 再 show"——让透明窗口可靠跳过任务栏的关键顺序；
-  // 3) show 后 1.5s 再兜底重申一次，覆盖开机早期 explorer/DPI 抖动。
-  // 注意：BrowserWindow 没有 isSkipTaskbar() getter，调用会抛 TypeError 中断后续
-  // createTray（导致托盘图标消失），这里只记录动作与可见性（isVisible 是合法 API）
+  // 窗口已带 WS_EX_TOOLWINDOW（见上方 type:'toolbar'），任务栏本就不会给它发按钮；这里的
+  // setSkipTaskbar(true)（底层 DeleteTab）只是幂等兜底，分别在创建后、ready-to-show、
+  // show 后 1.5s 各重申一次。注意：BrowserWindow 没有 isSkipTaskbar() getter，调用会抛
+  // TypeError 中断后续 createTray（导致托盘图标消失），这里只记录动作与可见性
+  //（isVisible 是合法 API）
   petWindow.setSkipTaskbar(true)
   debugLog(`[PetWindow] 创建后 setSkipTaskbar(true)`)
 
@@ -410,8 +526,6 @@ function createPetWindow() {
     petWindow.setSkipTaskbar(true)
     petWindow.show()
     debugLog(`[PetWindow] ready-to-show 已 show，isVisible=${petWindow.isVisible()}`)
-    // --hidden 自启会话：从这次 show 起排定 20s/60s 两次开机自愈（见 schedulePetBootHeal）
-    schedulePetBootHeal()
     setTimeout(() => {
       if (petWindow && !petWindow.isDestroyed()) {
         petWindow.setSkipTaskbar(true)
