@@ -4,6 +4,10 @@
 
 基于 Electron + Vue 3 + Element Plus + pixi-live2d-display 实现。
 
+<img width="2560" height="1187" alt="image" src="https://github.com/user-attachments/assets/aab4e918-2a82-48e7-9927-a5cc38ee7ea8" />
+<img width="2560" height="1187" alt="image" src="https://github.com/user-attachments/assets/8096d139-ab93-4ab9-8f66-5b06c81c2caf" />
+<img width="2560" height="1255" alt="image" src="https://github.com/user-attachments/assets/afc53221-bd77-48f8-a1fa-74c5284fa588" />
+
 ## ✨ 核心功能
 
 - 🐱 **双宠物陪伴** — 左右两只 Live2D 萌妹，呼吸、眨眼、表情变化
